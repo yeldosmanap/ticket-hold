@@ -1,0 +1,106 @@
+# Всё вместе с приложением:            docker compose up --build
+# Только инфраструктура (app из IDE):  docker compose up -d postgres redis kafka keycloak
+# Keycloak: http://localhost:8081 (консоль admin / admin), realm tickethold
+services:
+  postgres:
+    image: postgres:18-alpine
+    container_name: tickethold-postgres
+    environment:
+      POSTGRES_DB: tickethold
+      POSTGRES_USER: tickethold
+      POSTGRES_PASSWORD: tickethold
+    ports:
+      - "5434:5432"
+    volumes:
+      # Postgres 18+: том монтируется в /var/lib/postgresql (не в .../data)
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tickethold -d tickethold"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:8-alpine
+    container_name: tickethold-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  kafka:
+    image: apache/kafka:4.3.2
+    container_name: tickethold-kafka
+    ports:
+      - "9092:9092"
+    environment:
+      # Одиночный узел в режиме KRaft (без ZooKeeper)
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      # PLAINTEXT: для контейнеров внутри сети compose (kafka:29092)
+      # PLAINTEXT_HOST: для приложения, запущенного на хосте (localhost:9092)
+      KAFKA_LISTENERS: PLAINTEXT://:29092,CONTROLLER://:29093,PLAINTEXT_HOST://:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.2
+    container_name: tickethold-keycloak
+    # start-dev: HTTP и встроенная БД (H2). Realm импортируется при первом старте.
+    command: start-dev --import-realm
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      # Единый issuer для токенов: и браузер, и app в Docker видят iss=http://localhost:8081/realms/tickethold
+      KC_HOSTNAME: http://localhost:8081
+      # Обращения изнутри Docker-сети (app -> keycloak:8080 за JWKS) тоже обслуживаются
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HEALTH_ENABLED: "true"
+    ports:
+      - "8081:8080"
+    volumes:
+      - ./keycloak/tickethold-realm.json:/opt/keycloak/data/import/tickethold-realm.json:ro
+    healthcheck:
+      # в образе нет curl, поэтому проверяем /health/ready на management-порту 9000 через bash
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 && grep -q '\"status\": \"UP\"' <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+  app:
+    build: .
+    container_name: tickethold-app
+    ports:
+      - "8080:8080"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/tickethold
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      # issuer — как в токене (localhost:8081), а ключи подписи app берёт по внутреннему адресу
+      KEYCLOAK_ISSUER_URI: http://localhost:8081/realms/tickethold
+      KEYCLOAK_JWK_SET_URI: http://keycloak:8080/realms/tickethold/protocol/openid-connect/certs
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      kafka: { condition: service_healthy }
+      keycloak: { condition: service_healthy }
+
+volumes:
+  postgres-data:
