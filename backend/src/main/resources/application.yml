@@ -1,0 +1,84 @@
+spring:
+  application:
+    name: tickethold
+
+  datasource:
+    url: jdbc:postgresql://localhost:5432/tickethold
+    username: tickethold
+    password: tickethold
+
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate   # схема только через Flyway
+    properties:
+      hibernate:
+        jdbc.time_zone: UTC
+        # пакетная вставка: места генерируются сотнями при создании мероприятия
+        jdbc.batch_size: 50
+        order_inserts: true
+        order_updates: true
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+  data:
+    redis:
+      host: localhost
+      port: 6379
+
+  kafka:
+    bootstrap-servers: localhost:9092
+
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          # Должен совпадать с claim "iss" в токене (KC_HOSTNAME в docker-compose)
+          issuer-uri: ${KEYCLOAK_ISSUER_URI:http://localhost:8081/realms/tickethold}
+          # Откуда брать ключи подписи. Отдельно от issuer, чтобы app в Docker ходил на keycloak:8080
+          jwk-set-uri: ${KEYCLOAK_JWK_SET_URI:http://localhost:8081/realms/tickethold/protocol/openid-connect/certs}
+          # Токен должен быть выпущен для нашего API (audience mapper в realm)
+          audiences: tickethold-api
+          # Роли realm кладутся mapper'ом в claim "roles": USER -> ROLE_USER
+          authorities-claim-name: roles
+          authority-prefix: ROLE_
+
+  mvc:
+    problemdetails:
+      enabled: true   # единый формат ошибок RFC 7807
+
+server:
+  port: 8080
+
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+    operations-sorter: method
+    tags-sorter: alpha
+    display-request-duration: true
+    persist-authorization: true
+    oauth:
+      client-id: tickethold-frontend
+      use-pkce-with-authorization-code-grant: true
+      scopes: openid
+  default-produces-media-type: application/json
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+
+tickethold:
+  keycloak:
+    # Адрес Keycloak, доступный из браузера (для кнопки Authorize в Swagger UI)
+    realm-url: ${KEYCLOAK_ISSUER_URI:http://localhost:8081/realms/tickethold}
+  reservation:
+    hold-duration: 10m
+    max-seats: 6
+  kafka:
+    reservation-events-topic: reservation-events
